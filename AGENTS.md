@@ -5,52 +5,40 @@ as the published `v1.2.0` tag and GitHub Release (notes in `docs/releases/`).
 
 * Phase 1 = `instructions/phase1/` steps 01–25 — complete (historical reference).
 * Phase 2 = `instructions/phase2/` steps 26–36 — complete: optional model-driven web search on a generic tool foundation shipped in `v1.1.0`. Its MVP limits (one provider, one `web_search` tool, one call per user turn, no page fetching, no multi-hop agent) were superseded in `v1.2.0`.
-* Phase 3 = in progress (current implementation). Shipped toward `v1.2.0`: server-generated runtime context, the `calculator` and `fetch_url` tools, unified capability-aware tool guidance, and bounded **sequential** multi-step tool orchestration.
+* Phase 3 = COMPLETED. Shipped toward `v1.2.0`: server-generated runtime context, the `calculator` and `fetch_url` tools, unified capability-aware tool guidance, and bounded **sequential** multi-step tool orchestration.
+* Phase 4 = `instructions/phase4/` steps 56–86 — **PLANNED for `v1.3.0`; not implemented yet.** Only step 56 (contract and baseline lock: docs + baseline tests, no runtime behavior change) is done. Do not start Phase 4 work until the user explicitly asks for a numbered step.
+  - `steps/` — Numbered implementation steps (56–86), grouped in workstreams: streaming preview (58–67), CSV ingestion (68–72), XLSX ingestion (57, 73–80), integration/security (81–84), release prep (85–86). Follow them sequentially, completing and validating one step before starting the next; do not skip prerequisites.
+  - `references/` — v1.3.0 scope/design spec and the offline technical-decisions report supporting the steps. Planning material, not evidence of implemented or tested behavior.
+  - `README.md` — Phase overview, execution guidelines, and the step table. `MANIFEST.json` — step inventory and metadata.
+  - **Binding contract:** `docs/v1.3.0-contract.md` (created by step 56) locks the v1.3.0 target: scope, SSE event contract, truncation layers, XLSX safety gate, hermetic fixture rules, and step ownership. Read it together with the current step file before implementing anything.
+
+  **v1.3.0 scope lock — exactly two features, nothing else:**
+  1. **Provisional streaming for tool-enabled turns**: text from a tool-enabled round streams as `preview_delta` and is deterministically discarded via `preview_commit`/`preview_discard` (full event contract in `docs/v1.3.0-contract.md` §5–7). This **replaces** the v1.2.0 buffering of tool rounds — no feature flag, no toggle, no buffered fallback. Steps 58–59 harden the provider layer (finish reasons, interleaved tool-call fragments) first.
+  2. **Bounded spreadsheet ingestion**: `.csv` and `.xlsx` become single-document attachments through the existing `POST /api/files` pipeline, read-only, with hard extraction bounds and explicit partial-coverage reporting. No formula evaluation, no write-back.
+
+  **Planned dependencies (not installed; each install needs explicit approval per rule 2):** `csv-parse@7.0.3` exact for CSV; `@office-kit/xlsx@0.24.2` exact is only a **candidate** for XLSX and is subject to the step-57 feasibility spike (real package/API/adversarial proof). XLSX parsing requires bounded ZIP+OOXML prevalidation, child-process isolation, and measured resource limits, plus a strict **GO/NO-GO security gate** (contract §9). If XLSX fails the gate it **blocks the release** — never ship unsafe parsing to meet the version.
+
+  **Carried over unchanged:** the 4 model rounds / 3 tool executions / one-call-per-round sequential tool limits, quotas, `fetch_url` SSRF policy, untrusted-data boundaries, source attribution, and context/tool-result budgets. **Explicitly out of scope** (do not add, do not "prepare for"): `.xls`/`.xlsm`/macro-enabled or legacy Excel, OCR, formula execution, multi-file or multi-document uploads, RAG, new tool types, parallel tool calls, persistence, authentication, feature flags, `.csv`/`.xlsx` inside `fetch_url`, and any `AI_*` config change beyond what a step explicitly adds.
+
+  **Agent instructions:** Read the relevant step, the contract, and its references before making changes. Follow the defined scope and acceptance criteria. Do not skip steps or introduce unrelated changes. `instructions/phase4/README.md` ends with a **suggested per-step instruction block** (read only the requested step plus the contract and references; STOP on a security GO/NO-GO failure; report exit codes; wait for the next numbered step) — apply it unless the user overrides it.
 * `instructions/` is gitignored (local planning files).
 * Deep detail lives in `docs/` — read it there instead of duplicating it here.
 
 ## Project
 
-Local, **single-user** developer web app for chatting with locally hosted LLMs through an OpenAI-compatible API (llama.cpp, Ollama, LM Studio, …). Not a hardened multi-user service.
+Local, **single-user** developer web app for chatting with locally hosted LLMs through an OpenAI-compatible API (llama.cpp, Ollama, LM Studio, …). Not a hardened multi-user service. Current feature set and data flow: `README.md` and `docs/architecture.md`.
 
-v1.0.0 ships: provider connection test, SSE streaming with stop/cancel, sanitized Markdown, one attached TXT/MD/PDF used as chat context, context-size configuration + document truncation, conversation reset, structured errors end to end, temporary files with guaranteed cleanup, Vitest in both packages, Tailwind CSS v4 UI, Docker Compose behind a same-origin `/api` proxy.
+Chat state lives in browser memory/`localStorage` (tool and Web Search settings included); file storage is temporary; there is no database. ES modules, TS strict, ES2022+, no `any`.
 
 Not implemented: authentication, database/backend persistence, OCR, multiple documents/RAG, conversation persistence, parallel tool calls, page fetching inside `web_search`, and any tool that is enabled by default.
 
-**Tools** (foundation in v1.1.0, extended in v1.2.0): the backend drives model-invoked tools through a request-scoped `ToolRegistry`, streams `tool_start`/`tool_end`/`sources` lifecycle events, and the UI shows tool activity and source links. The tools are `web_search` (Tavily), `fetch_url` (read the textual content of one public HTTP(S) URL) and `calculator` (evaluate one arithmetic expression, no code-execution path). Each is a separate opt-in, off by default. A streaming turn may chain tools **sequentially** — at most 4 model rounds and 3 tool executions per turn, one tool call per round, never in parallel — finishing with the answer plus de-duplicated `[N]` sources. Tool calling follows the OpenAI-compatible tool schema the model returns; whether a given local model issues tool calls at all is up to that model/server (see `docs/architecture.md`).
+**Tools**: `web_search` (Tavily), `fetch_url` (textual content of one public HTTP(S) URL) and `calculator` (one arithmetic expression, no code-execution path) — each a separate opt-in, off by default, driven through a request-scoped `ToolRegistry` with `tool_start`/`tool_end`/`sources` lifecycle events. A streaming turn chains tools **sequentially** only: at most 4 model rounds and 3 tool executions, one tool call per round, never in parallel, finishing with de-duplicated `[N]` sources (limits table: `docs/architecture.md` §"Tool execution limits"). Whether a model issues tool calls at all depends on that model/server.
 
-**Runtime context**: a streaming request may carry the browser's IANA timezone and locale; the backend builds a server-authored system message with the current date, time and timezone from its own clock (never a client-provided instant). Absent and invalid are different cases: a request with **no** `runtimeContext` is accepted and the message falls back to a UTC-only form that states the user's local timezone and local date/time are unavailable, while a **present but invalid** `timeZone`/`locale` is rejected by the request schema as `VALIDATION_ERROR` with field-level detail.
+**Runtime context**: a streaming request may carry the browser's IANA timezone/locale; the backend composes a server-authored system message from **its own clock** (never a client-provided instant). Absent `runtimeContext` → accepted with a UTC-only fallback message; present but invalid `timeZone`/`locale` → `VALIDATION_ERROR` (details: `docs/security.md` §11).
 
 ## Layout
 
-```text
-backend/    Node 22 + Fastify 5 + TS (HTTP API)
-  src/config/     env.ts — AI_* vars, Zod-validated, holds all defaults
-  src/routes/     health.ts, provider.ts, chat.ts, files.ts
-  src/provider/   OpenAI-compatible client, SSE parser, Zod schemas
-  src/orchestration/ chatOrchestrator.ts (multi-step tool loop), toolCallValidation.ts, turnSources.ts
-  src/tools/      registry.ts, calculator*, fetchUrl*, webSearch*, untrustedContent.ts
-  src/search/     types.ts (WebSearchProvider contract), tavily.ts
-  src/extractors/ txt / markdown / pdf → normalized text
-  src/context/    token estimate, context budget, tool-result budget
-  src/files/      cleanup.ts — upload-dir containment, temp deletion
-  src/utils/      errorHandler.ts (AppError), documentContext.ts, runtimeContext.ts,
-                  systemInstructions.ts, toolGuidance.ts
-frontend/   Vue 3.5 + Vite 8 + TS + Tailwind CSS v4
-  src/components/  AppHeader, ProviderSettings + settings cards (Connection, Runtime,
-                   WebSearch, BuiltInTool), ChatMessages, ChatInput, ChatEmptyState,
-                   DocumentAttachment, AppIcon
-  src/services/    apiBase, provider, chat, files (fetch + SSE client)
-  src/composables/ useProviderSettings, useWebSearchSettings,
-                   useToolSettings, useConnectionTest (localStorage / shared test result)
-  src/utils/       markdown.ts (render+sanitize), parseApiError.ts,
-                   runtimeContext.ts (browser timezone/locale collection → `runtimeContext`)
-docs/       architecture.md, security.md, docker.md, smoke-test.md, releases/
-docker-compose.yml   backend + frontend; the model server stays on the host
-```
-
-Chat state lives in browser memory/`localStorage` (tool settings and Web Search settings
-included); file storage is temporary; there is no database. ES modules, TS strict, ES2022+, no `any`.
+Monorepo: `backend/` (Node 22 + Fastify 5 + TS, HTTP API), `frontend/` (Vue 3.5 + Vite 8 + TS + Tailwind CSS v4), `docs/`, `docker-compose.yml` (backend + frontend; the model server stays on the host). Full directory map: `docs/architecture.md` §Layout. Highest-traffic files: `backend/src/config/env.ts` (all `AI_*` defaults), `backend/src/provider/schemas.ts` (chat body validation), `backend/src/orchestration/chatOrchestrator.ts` (tool loop), `backend/src/routes/files.ts` (uploads), `frontend/src/services/` (API + SSE client), `frontend/src/utils/markdown.ts` (render + sanitize).
 
 ## Commands
 
@@ -64,18 +52,21 @@ pnpm lint:fix     # both
 
 ESLint is the only style check. There is no Prettier step: `pnpm format` is a backend no-op and root `pnpm format` fails (frontend has no such script) — never present it as validation.
 
+**Fast validation while iterating** (prefer scoped commands; run the full gate only when closing a step/PR):
+
+```bash
+pnpm --filter backend test src/path/to/file.test.ts   # single test file (backend)
+pnpm --filter frontend test src/path/to/file.test.ts  # single test file (frontend)
+pnpm --filter backend typecheck                       # typecheck one package
+pnpm --filter backend lint                            # lint one package
+pnpm verify                                           # full gate: test + typecheck + lint + build
+```
+
 Backend deps worth knowing: `@fastify/cors`, `@fastify/multipart`, `@fastify/sse`, Zod 4, `unpdf` (PDF text), `consola` (logging), `tsx`. Frontend: `markdown-it` + `dompurify`, Vitest + `@vue/test-utils` + jsdom.
 
 ## Configuration
 
-Backend env vars (prefix `AI_`): `HOST`, `PORT`, `CORS_ORIGINS`, `REQUEST_TIMEOUT_MS`, `MAX_UPLOAD_SIZE_MB`, `UPLOAD_DIR`, `DEFAULT_PROVIDER_TIMEOUT_MS`, `TEMP_FILE_MAX_AGE_MS`, `ENVIRONMENT`.
-
-`v1.2.0` adds **no** new `AI_*` variable: runtime context, the calculator and the
-fetch-URL guards are configured in code, and the Tavily key stays a browser-side value.
-Tool bounds are code constants — see the table in `docs/architecture.md`
-(“Tool execution limits”).
-
-`backend/src/config/env.ts` is the **source of truth** for defaults, types and validation — read it instead of trusting this file, and report drift instead of copying values. `backend/.env.example` documents `AI_TEMP_FILE_MAX_AGE_MS` with the matching 24-hour default of `86400000`.
+`backend/src/config/env.ts` is the **source of truth** for every `AI_*` variable, default, type and validation — read it instead of trusting this file or the docs, and report drift instead of copying values (`backend/.env.example` mirrors it). `v1.2.0` adds **no** new `AI_*` variable: runtime context, the calculator and the fetch-URL guards are code constants (table in `docs/architecture.md`, “Tool execution limits”); the Tavily key stays a browser-side value.
 
 Frontend: `VITE_API_URL` is an **optional build-time** value inlined into the bundle. Unset (default) = same-origin `/api/...`, proxied by the Vite dev server or nginx in Docker.
 
@@ -107,18 +98,7 @@ interface ChatRequest {
 }
 ```
 
-Only `POST /api/chat/stream` offers tools: `POST /api/chat` rejects requests that carry
-`webSearch` or an enabled `tools` entry, and returns no guidance. For a streaming turn the
-backend composes the capability-aware tool guidance as a server-authored `system` message
-that sits **ahead of the conversation**, never after the last user message: the
-server-authored block from `buildServerSystemMessages()` is ordered runtime context → tool
-guidance → document policy, followed by the document content as a `user` message and then
-the conversation history. That guidance message is orchestration state only — it is never
-returned to the browser as history. Only a request with every capability off registers no
-tool and streams directly and progressively; any single enabled tool puts the turn on the
-orchestrated path, where every tool round before the last is buffered and only the forced
-no-tools final round streams progressively. Streaming may emit `tool_start`, `tool_end` and
-`sources` events in addition to `start`/`delta`/`done`.
+Only `POST /api/chat/stream` offers tools: `POST /api/chat` rejects requests carrying `webSearch` or an enabled `tools` entry. Server-authored messages (`buildServerSystemMessages()`) are ordered runtime context → tool guidance → document policy and sit **ahead of the conversation**, never after the last user message; the guidance message is orchestration state only — never returned to the browser as history. With every capability off the turn registers no tool and streams progressively; any enabled tool puts it on the orchestrated path, where every round before the forced no-tools final round is buffered. Full data flow: `docs/architecture.md` §"Chat data flow". Streaming events: `start`/`delta`/`done` plus `tool_start`/`tool_end`/`sources`.
 
 Errors always use the envelope `{ error: { code, message, detail? } }`. `AppErrorCode` values live in `backend/src/utils/errorHandler.ts`; reuse an existing code before adding one, and keep `frontend/src/utils/parseApiError.ts` in sync.
 
@@ -126,19 +106,13 @@ Streaming uses `@fastify/sse` with `{ sse: 'manual' }`. Once headers are sent a 
 
 ## File Handling
 
-Supported: `.txt`, `.md` (UTF-8 text), `.pdf` (text extraction only, no OCR). One file per request (`backend/src/routes/files.ts`):
-
-1. Validate extension, MIME type when available, and `AI_MAX_UPLOAD_SIZE_MB` (multipart plugin; nginx caps the body at 11 MB so the backend stays authoritative).
-2. Store under `AI_UPLOAD_DIR` with a `randomUUID` filename — user input never controls the stored path.
-3. Extract text, normalize line endings, strip null characters, reject empty content.
-4. Respond `{ success, fileId, originalFilename, size, type, extraction? }` where `extraction` is `{ text, characterCount, warnings }` (PDF adds `pageCount`), and delete the temp file before replying. A cleanup failure must never mask the original error.
-5. Startup sweeps files older than `AI_TEMP_FILE_MAX_AGE_MS`; nothing persists between requests or sessions.
+Supported: `.txt`, `.md` (UTF-8 text), `.pdf` (text extraction only, no OCR). One file per request (`backend/src/routes/files.ts`); full pipeline and response shape: `docs/architecture.md` §"File handling". Invariants: validate extension, MIME type when available, and `AI_MAX_UPLOAD_SIZE_MB` (nginx caps the body at 11 MB so the backend stays authoritative); store under `AI_UPLOAD_DIR` with a `randomUUID` filename — user input never controls the stored path; delete the temp file before replying, and a cleanup failure must never mask the original error; startup sweeps files older than `AI_TEMP_FILE_MAX_AGE_MS`; nothing persists between requests or sessions.
 
 All deletions go through `files/cleanup.ts`: anchored to the upload directory, target must stay strictly inside it, never follows symlinks, missing file = already cleaned.
 
 Both chat routes apply `context/context-budget.ts` before calling the provider: the document is truncated to fit `context.maxTokens`, or the request fails with `DOCUMENT_CONTEXT_TOO_LARGE` / `CONTEXT_TOO_LARGE`.
 
-Treat document content as **untrusted data, not instructions**. The backend injects a system-priority policy message plus the document text at **user** priority inside `<document>` delimiters (instruction hierarchy), and must state when an answer is not supported by the uploaded document. The document policy is the last of the server-authored system messages (`buildServerSystemMessages()`: runtime context → tool guidance → document policy), and the document content follows as a `user` message ahead of the conversation history.
+Treat document content as **untrusted data, not instructions**: a server-authored policy message at system priority, the text inside `<document>` delimiters at **user** priority ahead of the conversation, and answers not supported by the document must be stated as such (`docs/security.md` §7/§14).
 
 ## Security Invariants
 
@@ -158,11 +132,11 @@ Treat document content as **untrusted data, not instructions**. The backend inje
 
 * Tests are colocated (`src/**/*.test.ts`, usually under `__tests__/`); Vitest `include` is `src/**/*.test.ts`.
 * `globals: false` — import `{ describe, it, expect, vi }` from `vitest`. Frontend runs jsdom + `@vue/test-utils` with `unstubGlobals: true`; never rely on a stubbed global leaking across tests.
-* Widen validation only as needed: package `test` → root `test` → `typecheck`/`lint` → `build`. Manual and Docker checks: `docs/smoke-test.md`.
+* Widen validation only as needed: package `test` → root `test` → `typecheck`/`lint` → `build` (or `pnpm verify` for the full gate in one command). Manual and Docker checks: `docs/smoke-test.md`.
 
 ## Workflow
 
-1. Read this file and the current step file (new work: `instructions/phase3/stepNN-*.md`).
+1. Read this file and the current step file (new work: `instructions/phase4/steps/stepNN-*.md`).
 2. Inspect related code and docs before implementing; implement only the requested step and leave the project working.
 3. Run the smallest relevant validation and report it honestly.
 4. Update the matching doc when behavior or usage changes: routes/structure/config → `docs/architecture.md`; security → `docs/security.md`; Docker/compose/proxy → `docs/docker.md`; manual checks → `docs/smoke-test.md`; commands/setup → `README.md`, `CONTRIBUTING.md`, package READMEs.
