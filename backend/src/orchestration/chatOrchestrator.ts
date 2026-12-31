@@ -839,7 +839,9 @@ export class ChatOrchestrator {
         } else if (event.type === "error") {
           parseErrorMessage = event.message;
         }
-        // "done" needs no handling; the loop ends when the stream completes.
+        // "done" and "finish" need no handling here; the loop ends when the
+        // stream completes. The preview policy built on the semantic finish
+        // event is wired in Steps 60–62 (this step only surfaces it).
       }
     } finally {
       // A round can end early (abort, malformed response, or consumer

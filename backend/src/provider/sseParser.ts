@@ -2,9 +2,19 @@
  * SSE (Server-Sent Events) parser for OpenAI-compatible streaming responses.
  *
  * Reads raw bytes from the upstream provider and emits structured events:
- *   - `delta` — a text chunk extracted from a `data:` field
- *   - `done`  — the `[DONE]` marker was received
- *   - `error` — malformed input or EOF without `[DONE]`
+ *   - `delta`  — a text chunk extracted from a `data:` field
+ *   - `finish` — the semantic completion reason observed for the generation
+ *                (`stop`, `tool_calls`, `length`, `content_filter`, `other`,
+ *                `missing`); emitted exactly once per successful stream,
+ *                immediately before `done`
+ *   - `done`   — the `[DONE]` marker was received; framing termination only,
+ *                never a semantic completion on its own
+ *   - `error`  — malformed input, a contradictory/malformed `finish_reason`,
+ *                or EOF without `[DONE]`
+ *
+ * The `finish` event is the provider-internal semantic completion signal of
+ * contract §6 (`docs/v1.3.0-contract.md`); it is distinct from the wire-level
+ * `[DONE]` marker and must not be confused with it.
  *
  * Handles:
  *   - Arbitrary chunk boundaries (an SSE event may span multiple chunks)
@@ -23,6 +33,38 @@
 export interface SseDelta {
   type: "delta";
   text: string;
+}
+
+/**
+ * The semantic completion reason for a generation (contract §6).
+ *
+ * `missing` means the provider sent `[DONE]` without any non-null, non-empty
+ * `finish_reason` (the documented compatibility gap; empty strings count as
+ * absent); `other` means it sent a string this project does not recognize.
+ * Neither is an error: both are unproven completions the caller's policy
+ * must handle.
+ */
+export type ProviderFinishReason =
+  | "stop"
+  | "tool_calls"
+  | "length"
+  | "content_filter"
+  | "other"
+  | "missing";
+
+/**
+ * A semantic completion signal, emitted exactly once per successful stream
+ * immediately before {@link SseDone} when `[DONE]` arrives.
+ *
+ * Backward compatibility: this event is purely additive. Consumers that match
+ * on known event types and ignore the rest (the route and orchestrator event
+ * loops do) are unaffected; `delta`, `tool_calls` and the EOF-without-`[DONE]`
+ * error behave exactly as before. The preview policy built on this event is
+ * wired in Steps 60–62 — see {@link canCommitRoundPreview}.
+ */
+export interface SseFinish {
+  type: "finish";
+  reason: ProviderFinishReason;
 }
 
 /** The `[DONE]` marker was received. Stream is complete. */
@@ -61,7 +103,7 @@ export interface SseError {
 }
 
 /** Union of all events emitted by the parser. */
-export type SseEvent = SseDelta | SseDone | SseToolCalls | SseError;
+export type SseEvent = SseDelta | SseFinish | SseDone | SseToolCalls | SseError;
 
 // ── Parsed SSE payload (lenient) ────────────────────────────────────────────
 
@@ -121,6 +163,15 @@ export class SseParser {
    */
   private readonly decoder = new TextDecoder();
 
+  /**
+   * The last non-null, non-empty `finish_reason` observed in this stream, as
+   * a raw provider string (contract §6). Empty strings are treated as absent
+   * and never recorded. Stays `null` until one arrives; a second, different
+   * non-null value is a contradiction and yields a deterministic parser error
+   * instead of guessing a completion.
+   */
+  private lastFinishReason: string | null = null;
+
   /** Tracks whether [DONE] marker was received (stream completed successfully). */
   private receivedDone = false;
 
@@ -143,9 +194,11 @@ export class SseParser {
    * Feed raw bytes into the parser and yield events as they become available.
    *
    * The returned async generator completes when:
-   *   - `[DONE]` is received → yields `SseDone` then closes
+   *   - `[DONE]` is received → yields `SseFinish` (the semantic completion
+   *     reason) then `SseDone` (framing termination), then closes
    *   - EOF is reached → yields `SseError` (unless `[DONE]` was already seen)
-   *   - An unrecoverable parse error occurs → yields `SseError`
+   *   - An unrecoverable parse error occurs (including a malformed or
+   *     contradictory `finish_reason`) → yields `SseError`
    *   - Abort signal is triggered → yields `SseError` and stops
    */
   async *parse(
@@ -235,9 +288,9 @@ export class SseParser {
       if (line === "") {
         // Empty line → end of current SSE event
         if (currentEventLines.length > 0) {
-          const event = this.parseSseEvent(currentEventLines);
-          if (event) {
-            events.push(event);
+          const parsed = this.parseSseEvent(currentEventLines);
+          if (parsed) {
+            events.push(...parsed);
           }
           currentEventLines = [];
         }
@@ -260,9 +313,11 @@ export class SseParser {
 
   /**
    * Parse a single SSE event from its constituent lines.
-   * Returns null if the event is malformed or should be ignored.
+   * Returns null if the event is malformed or should be ignored. A `[DONE]`
+   * marker parses to the pair `[finish, done]`: the semantic completion
+   * reason first, then the framing termination.
    */
-  private parseSseEvent(lines: string[]): SseEvent | null {
+  private parseSseEvent(lines: string[]): SseEvent[] | null {
     let data = "";
 
     for (const line of lines) {
@@ -295,10 +350,23 @@ export class SseParser {
       }
     }
 
-    // Handle [DONE] marker
+    // Handle [DONE] marker: framing termination only (contract §6). The
+    // semantic completion reason is emitted first, exactly once per
+    // successful stream, so `done` can never be mistaken for a completion by
+    // itself. Because both events are produced from this one frame, `finish`
+    // always precedes `done` by construction — `[DONE]` can never occur
+    // before a semantic finish.
     if (data === "[DONE]") {
       this.receivedDone = true;
-      return { type: "done" };
+      return [
+        {
+          type: "finish",
+          reason: this.lastFinishReason === null
+            ? "missing"
+            : mapFinishReason(this.lastFinishReason),
+        },
+        { type: "done" },
+      ];
     }
 
     // If we have data, try to extract text delta or tool calls
@@ -308,8 +376,9 @@ export class SseParser {
         parsed = JSON.parse(data) as ParsedSseData;
       } catch {
         // Not valid JSON — treat the raw data as the delta text. Raw text
-        // streams cannot carry tool calls, so no accumulation happens here.
-        return { type: "delta", text: data };
+        // streams cannot carry tool calls or a finish_reason, so no
+        // accumulation happens here.
+        return [{ type: "delta", text: data }];
       }
 
       const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
@@ -317,6 +386,37 @@ export class SseParser {
       // Accumulate streamed tool calls by index before deciding the event.
       let toolCallsFinishReason = false;
       for (const choice of choices) {
+        // Validate `finish_reason` before anything else in this frame
+        // (contract §6): a wrong-typed value or a second, different non-null
+        // value in the same completion is a wire violation — signal a
+        // deterministic parser error instead of guessing success. Repeating
+        // the same value is not contradictory and is allowed. Empty strings
+        // are treated as absent and never recorded: some compatible servers
+        // (Ollama before ollama#4368, SGLang) send "" on non-final chunks to
+        // mean "not finished", and the non-streaming client normalizes the
+        // value the same way (`choice.finish_reason || null`).
+        const rawFinishReason = choice?.finish_reason;
+        if (
+          rawFinishReason !== undefined &&
+          rawFinishReason !== null &&
+          rawFinishReason !== ""
+        ) {
+          if (typeof rawFinishReason !== "string") {
+            return [
+              { type: "error", message: "Provider sent a malformed finish_reason type." },
+            ];
+          }
+          if (this.lastFinishReason !== null && this.lastFinishReason !== rawFinishReason) {
+            return [
+              {
+                type: "error",
+                message: "Provider sent conflicting finish_reason values in one completion.",
+              },
+            ];
+          }
+          this.lastFinishReason = rawFinishReason;
+        }
+
         const delta = choice?.delta;
         const toolCallFragments = Array.isArray(delta?.tool_calls)
           ? delta.tool_calls
@@ -337,14 +437,14 @@ export class SseParser {
           a.index - b.index,
         );
         this.toolCalls.clear();
-        return { type: "tool_calls", toolCalls };
+        return [{ type: "tool_calls", toolCalls }];
       }
 
       // Existing normal-text path (choices[0].delta.content). Content is a
       // string in the OpenAI contract; non-string values are ignored.
       const content = choices[0]?.delta?.content;
       if (typeof content === "string") {
-        return { type: "delta", text: content };
+        return [{ type: "delta", text: content }];
       }
 
       // If JSON parsing succeeded but neither content nor tool calls were
@@ -415,7 +515,84 @@ export class SseParser {
   }
 }
 
+// ── Round completion policy (contract §6) ────────────────────────────────────
+
+/** The round facts the commit policy reasons about (contract §6). */
+export interface RoundCompletionPolicyInput {
+  /** Semantic finish reason observed for the round ("missing" when absent). */
+  finishReason: ProviderFinishReason;
+  /** Whether the transport `[DONE]` marker was received for the round. */
+  doneReceived: boolean;
+  /** Whether the round carried any tool-call fragment (id, function name,
+   *  function arguments, or an index-keyed `delta.tool_calls` entry). */
+  toolFragmentsObserved: boolean;
+  /** Whether tools were structurally attached to the round (an orchestrated
+   *  tool round), versus a no-tools pass-through or forced final round. */
+  toolsAttachedToRound: boolean;
+}
+
+/**
+ * Whether a round's preview may be committed as a final answer
+ * (contract §6). A preview commits only with a clean `stop` completion and
+ * `[DONE]`, or under the strictly documented missing-finish compatibility
+ * exception — and never with tool fragments in the round.
+ *
+ * The documented exception additionally requires that the text be ordinary
+ * assistant text without harness-owned boundary markers; that is a property
+ * of the preview text itself, enforced by the preview pipeline (Steps
+ * 60–62), not by this predicate.
+ *
+ * This is the explicit policy the caller/stream-adapter layers apply; the
+ * parser itself only reports facts (the `finish` event and deterministic
+ * errors) and never decides to commit anything.
+ */
+export function canCommitRoundPreview(input: RoundCompletionPolicyInput): boolean {
+  // Exception condition 1: transport EOF without [DONE] is never a completion.
+  if (!input.doneReceived) {
+    return false;
+  }
+  // Exception condition 2 / contract §6 rows 2–4: any tool fragment forbids
+  // committing, whatever the reason says.
+  if (input.toolFragmentsObserved) {
+    return false;
+  }
+  // Clean stop completion (contract §6 row 1): commit on both the tool-enabled
+  // and the no-tools path.
+  if (input.finishReason === "stop") {
+    return true;
+  }
+  // Documented [DONE]-without-finish_reason exception: accepted only for a
+  // round where a tool call was structurally impossible (condition 4).
+  if (input.finishReason === "missing") {
+    return !input.toolsAttachedToRound;
+  }
+  // tool_calls / length / content_filter / other: unproven or contradictory
+  // completions — must not commit.
+  return false;
+}
+
 // ── Convenience function ────────────────────────────────────────────────────
+
+/**
+ * Map a raw provider `finish_reason` string onto the project's semantic
+ * vocabulary. Recognized values map one-to-one; any other string becomes
+ * "other" (an unproven completion, contract §6) — never an error, never a
+ * guess.
+ */
+function mapFinishReason(raw: string): ProviderFinishReason {
+  switch (raw) {
+    case "stop":
+      return "stop";
+    case "tool_calls":
+      return "tool_calls";
+    case "length":
+      return "length";
+    case "content_filter":
+      return "content_filter";
+    default:
+      return "other";
+  }
+}
 
 /**
  * Parse an entire stream at once, returning all events in order.

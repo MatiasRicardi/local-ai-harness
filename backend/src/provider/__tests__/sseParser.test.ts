@@ -89,13 +89,16 @@ describe("SseParser - Basic deltas", () => {
 // ── [DONE] marker tests ──────────────────────────────────────────────────────
 
 describe("SseParser - [DONE] marker", () => {
-  it("parses [DONE] as done event", async () => {
+  it("parses [DONE] as a finish event followed by done", async () => {
     const reader = createReader("data: [DONE]\n\n");
 
     const events = await parseSseStream(reader);
 
-    expect(events).toHaveLength(1);
-    expect(events[0]).toEqual({ type: "done" });
+    // No chunk carried a finish_reason, so the semantic completion is the
+    // documented "missing" gap (contract §6, Step 58); done is framing only.
+    expect(events).toHaveLength(2);
+    expect(events[0]).toEqual({ type: "finish", reason: "missing" });
+    expect(events[1]).toEqual({ type: "done" });
   });
 
   it("parses deltas followed by [DONE]", async () => {
@@ -105,9 +108,10 @@ describe("SseParser - [DONE] marker", () => {
 
     const events = await parseSseStream(reader);
 
-    expect(events).toHaveLength(2);
+    expect(events).toHaveLength(3);
     expect(events[0]).toEqual({ type: "delta", text: "Hello" });
-    expect(events[1]).toEqual({ type: "done" });
+    expect(events[1]).toEqual({ type: "finish", reason: "missing" });
+    expect(events[2]).toEqual({ type: "done" });
   });
 
   it("stops parsing after [DONE]", async () => {
@@ -117,9 +121,10 @@ describe("SseParser - [DONE] marker", () => {
 
     const events = await parseSseStream(reader);
 
-    expect(events).toHaveLength(2);
+    expect(events).toHaveLength(3);
     expect(events[0]).toEqual({ type: "delta", text: "Hello" });
-    expect(events[1]).toEqual({ type: "done" });
+    expect(events[1]).toEqual({ type: "finish", reason: "missing" });
+    expect(events[2]).toEqual({ type: "done" });
   });
 });
 
@@ -308,8 +313,9 @@ describe("SseParser - Edge cases", () => {
 
     const events = await parseSseStream(reader);
 
-    expect(events).toHaveLength(1);
-    expect(events[0]).toEqual({ type: "done" });
+    expect(events).toHaveLength(2);
+    expect(events[0]).toEqual({ type: "finish", reason: "missing" });
+    expect(events[1]).toEqual({ type: "done" });
   });
 
   it("handles [DONE] with extra whitespace", async () => {
@@ -331,8 +337,9 @@ describe("SseParser - Edge cases", () => {
     const events = await parseSseStream(reader);
 
     // [DONE] with leading whitespace after colon is trimmed, so it matches
-    expect(events).toHaveLength(1);
-    expect(events[0]).toEqual({ type: "done" });
+    expect(events).toHaveLength(2);
+    expect(events[0]).toEqual({ type: "finish", reason: "missing" });
+    expect(events[1]).toEqual({ type: "done" });
   });
 
   it("handles very long delta", async () => {
@@ -368,25 +375,27 @@ describe("CRLF line endings", () => {
       'data: {"choices":[{"delta":{"content":"Hola"}}]}\r\n\r\ndata: [DONE]\r\n',
     );
     const events = await parseSseStream(reader);
-    expect(events).toHaveLength(2); // delta + done
+    expect(events).toHaveLength(3); // finish + delta + done
     expect(events[0].type).toBe("delta");
     if (events[0].type === "delta") {
       expect(events[0].text).toBe("Hola");
     }
-    expect(events[1].type).toBe("done");
+    expect(events[1]).toEqual({ type: "finish", reason: "missing" });
+    expect(events[2].type).toBe("done");
   });
 
   it("handles [DONE] after CRLF without leaking raw JSON or a spurious EOF error", async () => {
     // Regression: with CRLF the blank line before [DONE] split to "\r", so the
     // two events merged into one delta carrying the raw JSON + "[DONE]" and the
-    // stream then ended without a proper [DONE]. Must be delta + done only.
+    // stream then ended without a proper [DONE]. Must be delta + finish + done only.
     const reader = createReader(
       'data: {"choices":[{"delta":{"content":"Hola"}}]}\r\n\r\ndata: [DONE]\r\n',
     );
     const events = await parseSseStream(reader);
-    expect(events).toHaveLength(2);
+    expect(events).toHaveLength(3);
     expect(events[0].type).toBe("delta");
-    expect(events[1].type).toBe("done");
+    expect(events[1]).toEqual({ type: "finish", reason: "missing" });
+    expect(events[2].type).toBe("done");
   });
 
   it("normalizes CRLF when the blank-line separator is split across chunks", async () => {
@@ -398,12 +407,13 @@ describe("CRLF line endings", () => {
       '\ndata: [DONE]\r\n',
     ]);
     const events = await parseSseStream(reader);
-    expect(events).toHaveLength(2);
+    expect(events).toHaveLength(3);
     expect(events[0].type).toBe("delta");
     if (events[0].type === "delta") {
       expect(events[0].text).toBe("A");
     }
-    expect(events[1].type).toBe("done");
+    expect(events[1]).toEqual({ type: "finish", reason: "missing" });
+    expect(events[2].type).toBe("done");
   });
 });
 

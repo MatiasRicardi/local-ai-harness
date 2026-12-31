@@ -8,6 +8,11 @@
  * orchestrated turn — so a later step cannot silently change a guarantee. The
  * companion specification is `docs/v1.3.0-contract.md`.
  *
+ * Updated by Step 58: the parser now surfaces a typed `finish` event carrying
+ * the semantic completion reason (contract §6), so the former "finish_reason
+ * is opaque" baseline asserts that signal instead of its absence. Everything
+ * else remains v1.2.0 characterization.
+ *
  * Nothing here asserts `v1.3.0` behavior that is not implemented yet, and the
  * fixtures never touch the network: every stream is a fake provider built from
  * deterministic bytes.
@@ -43,11 +48,12 @@ import {
 } from "./fixtures/fakeProviderStream.js";
 
 /**
- * The only event types the current parser can produce. A `v1.3.0` preview event
- * is a route-level concept (built from orchestrator events), so the parser layer
- * must not gain any of these names by accident.
+ * The only event types the parser can produce. `finish` was introduced by
+ * Step 58 (contract §6: the semantic completion signal). A `v1.3.0` preview
+ * event is a route-level concept (built from orchestrator events), so the
+ * parser layer must not gain any of these names by accident.
  */
-const PARSER_EVENT_TYPES = ["delta", "tool_calls", "done", "error"] as const;
+const PARSER_EVENT_TYPES = ["delta", "tool_calls", "finish", "done", "error"] as const;
 
 function typesOf(events: SseEvent[]): string[] {
   return events.map((event) => event.type);
@@ -114,7 +120,7 @@ describe("Baseline: [DONE] marker vs transport EOF", () => {
     const round = answerRound("Two plus two is four.");
     const events = await collectEvents(readerFromText(framesToText(round.frames)));
 
-    expect(typesOf(events)).toEqual(["delta", "done"]);
+    expect(typesOf(events)).toEqual(["delta", "finish", "done"]);
     expect(textOf(events)).toBe("Two plus two is four.");
     expect(events.filter((event) => event.type === "done")).toHaveLength(1);
     expect(events.filter((event) => event.type === "error")).toHaveLength(0);
@@ -147,7 +153,9 @@ describe("Baseline: [DONE] marker vs transport EOF", () => {
     const round = answerRoundWithoutFinishReason("Sunny tomorrow.");
     const events = await collectEvents(readerFromText(framesToText(round.frames)));
 
-    expect(typesOf(events)).toEqual(["delta", "done"]);
+    // The typed "missing" gap (Step 58): the round still completes, and the
+    // caller's policy decides what the gap permits (contract §6).
+    expect(typesOf(events)).toEqual(["delta", "finish", "done"]);
     expect(textOf(events)).toBe("Sunny tomorrow.");
   });
 
@@ -158,57 +166,73 @@ describe("Baseline: [DONE] marker vs transport EOF", () => {
     const round = answerRoundWithoutFinishReasonProperty("Sunny tomorrow.");
     const events = await collectEvents(readerFromText(framesToText(round.frames)));
 
-    expect(typesOf(events)).toEqual(["delta", "done"]);
+    expect(typesOf(events)).toEqual(["delta", "finish", "done"]);
     expect(textOf(events)).toBe("Sunny tomorrow.");
     expect(framesToText(round.frames)).not.toContain("finish_reason");
   });
 });
 
-// ── finish_reason is opaque today (gap Step 58 closes) ──────────────────────
+// ── finish_reason is a typed semantic signal (Step 58, contract §6) ─────────
 
-describe("Baseline: finish_reason is not surfaced by the parser", () => {
+describe("finish_reason is surfaced as a semantic finish event (Step 58)", () => {
   const text = "A complete-looking answer";
   const reasons = ["stop", "length", "content_filter", "some_server_specific_stop", null];
 
-  it("produces byte-identical events for every finish_reason", async () => {
-    const perReason: SseEvent[][] = [];
+  it("maps every finish_reason to its own semantic finish event", async () => {
+    // The wire bytes are identical across these rounds (locked by the
+    // deterministic-fixture suite above); Step 58 introduced the semantic
+    // signal without changing them. The parsed events are no longer identical:
+    // each reason now maps to its own `finish` event, so callers can decide
+    // "do not commit this text" (contract §6).
+    const expectedReasons: Record<string, string> = {
+      stop: "stop",
+      length: "length",
+      content_filter: "content_filter",
+      some_server_specific_stop: "other",
+      missing: "missing",
+    };
+
     for (const reason of reasons) {
       const events = await collectEvents(
         readerFromText(framesToText([contentFrame(text, reason), doneFrame()])),
       );
-      perReason.push(events);
-    }
 
-    // `length` / `content_filter` / unknown / absent are all indistinguishable
-    // from `stop` today, so no caller can yet decide "do not commit this text".
-    // Step 58 has to introduce that signal without changing these byte forms.
-    for (const events of perReason) {
-      expect(events).toEqual(perReason[0]);
+      const key = reason === null ? "missing" : reason;
+      expect(typesOf(events)).toEqual(["delta", "finish", "done"]);
+      expect(textOf(events)).toBe(text);
+      const finishEvent = events[1];
+      if (finishEvent?.type !== "finish") {
+        throw new Error("expected a finish event");
+      }
+      expect(finishEvent.reason).toBe(expectedReasons[key]);
     }
-    expect(typesOf(perReason[0])).toEqual(["delta", "done"]);
   });
 
-  it("keeps a length-truncated round looking like a normal answer today", async () => {
+  it("surfaces a length-truncated round as finish 'length', not a clean stop", async () => {
     const round = truncatedOutputRound("The answer is definitely");
     const events = await collectEvents(readerFromText(framesToText(round.frames)));
 
-    // Documented as a defect the contract forbids in v1.3.0: a truncated round
-    // must not be treated as a clean completion once preview events exist.
+    // The contract forbids treating a truncated round as a clean completion:
+    // the parser now surfaces the typed reason (Step 58), and the preview
+    // policy must not commit on it. Mapping the finish onto the browser-facing
+    // error path is Steps 62–63.
     expect(round.finishReason).toBe("length");
-    expect(typesOf(events)).toEqual(["delta", "done"]);
+    expect(typesOf(events)).toEqual(["delta", "finish", "done"]);
+    expect(events[1]).toEqual({ type: "finish", reason: "length" });
   });
 
   it("drops the fragments of a length round and reports ordinary truncated text", async () => {
     // The other contradictory completion shape of contract §6: `length` together
-    // with stray tool-call fragments. The parser drops the fragments and ends the
-    // round as plain (truncated) text — no tool event, no error. Step 59 turns it
-    // into a typed chunk-integrity failure.
+    // with stray tool-call fragments. The parser still drops the fragments and
+    // ends the round as plain (truncated) text — no tool event, no error — but
+    // now surfaces the typed "length" reason (Step 58). Step 59 turns the
+    // contradictory shape itself into a typed chunk-integrity failure.
     const round = lengthWithStrayToolCallFragmentsRound({ text: "It continues but ran out of" });
     const events = await collectEvents(readerFromText(framesToText(round.frames)));
 
     expect(round.finishReason).toBe("length");
     expect(round.toolCallCount).toBe(1);
-    expect(typesOf(events)).toEqual(["delta", "done"]);
+    expect(typesOf(events)).toEqual(["delta", "finish", "done"]);
     expect(textOf(events)).toBe("It continues but ran out of");
     expect(events).not.toContainEqual(expect.objectContaining({ type: "tool_calls" }));
     expect(events).not.toContainEqual(expect.objectContaining({ type: "error" }));
@@ -223,11 +247,12 @@ describe("Baseline: finish_reason is not surfaced by the parser", () => {
       readerFromText(framesToText([contentFrameOmittingFinishReason(text), doneFrame()])),
     );
 
-    // The parser never inspects a missing or null reason, so both wire shapes end
-    // at `[DONE]` identically. Step 58 may type a missing reason as a gap, but it
-    // may not decide the two shapes apart silently at this layer.
+    // Step 58 types a missing reason as the "missing" gap; both wire shapes
+    // still end at `[DONE]` identically, and this layer does not decide the two
+    // shapes apart — the caller's policy does (contract §6).
     expect(omitted).toEqual(explicitNull);
-    expect(typesOf(explicitNull)).toEqual(["delta", "done"]);
+    expect(typesOf(explicitNull)).toEqual(["delta", "finish", "done"]);
+    expect(explicitNull[1]).toEqual({ type: "finish", reason: "missing" });
   });
 
   it("sends the two missing-reason shapes as genuinely different bytes", () => {
@@ -265,16 +290,18 @@ describe("Baseline: tool-call fragments", () => {
     // The filler text is emitted as a delta before the round is known to be a
     // tool round — exactly the text v1.3.0 sends as a discardable preview.
     expect(textOf(events)).toBe("Let me work that out.");
-    expect(typesOf(events)).toEqual(["delta", "tool_calls", "done"]);
+    expect(typesOf(events)).toEqual(["delta", "tool_calls", "finish", "done"]);
   });
 
-  it("silently ignores a tool_calls finish reason with no fragments (contradictory state)", async () => {
+  it("reports a tool_calls finish reason with no fragments (Step 59 owns the rejection)", async () => {
     const round = contradictoryToolCallsRound();
     const events = await collectEvents(readerFromText(framesToText(round.frames)));
 
-    // Today this contradictory round parses as a clean completion. The v1.3.0
+    // This contradictory round still parses without a tool_calls event or an
+    // error, but the parser now reports the semantic reason (Step 58). The v1.3.0
     // contract forbids committing a preview on it; Step 59 owns the rejection.
-    expect(typesOf(events)).toEqual(["done"]);
+    expect(typesOf(events)).toEqual(["finish", "done"]);
+    expect(events[0]).toEqual({ type: "finish", reason: "tool_calls" });
     expect(events.some((event) => event.type === "tool_calls")).toBe(false);
   });
 
@@ -282,13 +309,14 @@ describe("Baseline: tool-call fragments", () => {
     const round = stopWithStrayToolCallFragmentsRound({ text: "The answer is 4." });
     const events = await collectEvents(readerFromText(framesToText(round.frames)));
 
-    // The contract §6 "stop + fragments" row: today the contradictory shape is a
-    // silent success — the fragments never reach the caller and the text answer
-    // completes normally. Step 59 must turn it into a typed integrity failure
-    // without ever executing the incomplete call.
+    // The contract §6 "stop + fragments" row: the contradictory shape is still
+    // a silent success at this layer — the fragments never reach the caller and
+    // the text answer completes normally — but the parser now surfaces the
+    // typed "stop" reason (Step 58). Step 59 must turn it into a typed
+    // integrity failure without ever executing the incomplete call.
     expect(round.toolCallCount).toBe(1);
     expect(round.finishReason).toBe("stop");
-    expect(typesOf(events)).toEqual(["delta", "done"]);
+    expect(typesOf(events)).toEqual(["delta", "finish", "done"]);
     expect(textOf(events)).toBe("The answer is 4.");
     expect(events.some((event) => event.type === "tool_calls")).toBe(false);
     expect(events.some((event) => event.type === "error")).toBe(false);
@@ -299,8 +327,9 @@ describe("Baseline: tool-call fragments", () => {
     const { single, sliced } = await parseRound(round);
 
     // A textless tool round is legal today and stays legal in v1.3.0: the parse
-    // is a `tool_calls` event and a `done`, with no delta of any kind in between.
-    expect(typesOf(single)).toEqual(["tool_calls", "done"]);
+    // is a `tool_calls` event, the semantic `finish` and a `done`, with no delta
+    // of any kind in between.
+    expect(typesOf(single)).toEqual(["tool_calls", "finish", "done"]);
     expect(textOf(single)).toBe("");
     if (single[0].type !== "tool_calls") {
       throw new Error("expected a tool_calls event");
@@ -332,7 +361,7 @@ describe("Baseline: provider text containing U+0000", () => {
     const text = textOf(events);
     expect(text).toContain("\u0000");
     expect(text).toBe("2 + 2 = \u0000 4I am \u0000 sure.");
-    expect(typesOf(events)).toEqual(["delta", "delta", "done"]);
+    expect(typesOf(events)).toEqual(["delta", "delta", "finish", "done"]);
   });
 });
 
@@ -381,7 +410,9 @@ describe("Baseline: three tools then the forced final round", () => {
       const events = await collectEvents(readerFromText(framesToText(round.frames)));
       const isToolRound = round.toolCallCount > 0;
 
-      expect(typesOf(events)).toEqual(isToolRound ? ["delta", "tool_calls", "done"] : ["delta", "done"]);
+      expect(typesOf(events)).toEqual(
+        isToolRound ? ["delta", "tool_calls", "finish", "done"] : ["delta", "finish", "done"],
+      );
       expect(events[events.length - 1]).toEqual({ type: "done" });
       expect(typesOf(events).filter((type) => type === "error")).toHaveLength(0);
     }
