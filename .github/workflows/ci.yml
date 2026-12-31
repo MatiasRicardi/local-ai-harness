@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Superseded runs of the same workflow on the same ref are cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Quality gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Reads the pinned packageManager field from package.json (pnpm@11.26.0)
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      # Informational only: dependency findings never fail this job.
+      # Scanned per package because the repo is a pnpm workspace: a root scan
+      # would use the (empty) root inventory and report false "missing"
+      # findings for every workspace dependency. Each scan is its own step
+      # because depvitals exits 1 when it reports findings and run steps use
+      # bash -e: a failing scan in a shared block would skip the next command.
+      - name: Dependency report - backend (informational)
+        continue-on-error: true
+        run: npx --yes depvitals backend
+
+      - name: Dependency report - frontend (informational)
+        continue-on-error: true
+        run: npx --yes depvitals frontend
+
+      - name: Test
+        run: pnpm test
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Build
+        run: pnpm build
+
+  docker:
+    name: Docker Compose smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compose config syntax
+        run: docker compose config -q
+
+      - name: Build images
+        run: docker compose build
+
+      - name: Start stack (waits for backend healthcheck)
+        run: docker compose up -d --wait
+
+      - name: nginx accepts its config
+        run: docker compose exec -T frontend nginx -t
+
+      - name: UI reachable
+        run: curl -fsS -o /dev/null http://127.0.0.1:8080/
+
+      - name: Proxied health
+        run: curl -fsS http://127.0.0.1:8080/api/health
+
+      - name: Upload through the proxy
+        run: |
+          printf 'ci probe\n' > /tmp/probe.txt
+          curl -fsS -F "file=@/tmp/probe.txt" http://127.0.0.1:8080/api/files
+
+      - name: Stack logs (on failure)
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Stop stack
+        if: always()
+        run: docker compose down -v

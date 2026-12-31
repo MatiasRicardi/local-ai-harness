@@ -15,6 +15,7 @@
     "test:frontend": "pnpm --filter frontend test",
     "test": "pnpm test:backend && pnpm test:frontend",
     "lint": "pnpm --filter backend lint && pnpm --filter frontend lint",
+    "verify": "pnpm test && pnpm typecheck && pnpm lint && pnpm build",
     "format": "pnpm --filter backend format && pnpm --filter frontend format",
     "clean": "pnpm --filter backend clean && pnpm --filter frontend clean"
   },
