@@ -47,7 +47,7 @@ describe("finish event — reason mapping", () => {
     ["length", "length"],
     ["content_filter", "content_filter"],
     ["some_server_specific_stop", "other"],
-    ["", "other"],
+    ["", "missing"],
     [null, "missing"],
   ];
 
@@ -80,6 +80,28 @@ describe("finish event — reason mapping", () => {
 
     expect(withOmitted).toEqual(withNull);
     expect(withOmitted[1]).toEqual({ type: "finish", reason: "missing" });
+  });
+
+  it("treats an empty-string finish_reason as absent (Ollama/SGLang compat)", async () => {
+    // "" on non-final chunks means "not finished yet": it must not be
+    // recorded as a reason, and a real reason arriving on a later chunk
+    // must not be flagged as a contradiction (regression: such streams
+    // completed normally before this parser change).
+    const frames = [
+      contentFrame("Partial. ", ""),
+      contentFrame("answer.", "stop"),
+      doneFrame(),
+    ];
+    const events = await collectEvents(readerFromText(framesToText(frames)));
+
+    expect(events.map((event) => event.type)).toEqual(["delta", "delta", "finish", "done"]);
+    expect(events[2]).toEqual({ type: "finish", reason: "stop" });
+
+    // A stream that only ever sends "" reports the documented missing gap.
+    const onlyEmpty = await collectEvents(
+      readerFromText(framesToText([contentFrame("Answer.", ""), doneFrame()])),
+    );
+    expect(onlyEmpty[1]).toEqual({ type: "finish", reason: "missing" });
   });
 });
 

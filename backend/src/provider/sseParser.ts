@@ -38,10 +38,11 @@ export interface SseDelta {
 /**
  * The semantic completion reason for a generation (contract §6).
  *
- * `missing` means the provider sent `[DONE]` without any non-null
- * `finish_reason` (the documented compatibility gap); `other` means it sent a
- * string this project does not recognize. Neither is an error: both are
- * unproven completions the caller's policy must handle.
+ * `missing` means the provider sent `[DONE]` without any non-null, non-empty
+ * `finish_reason` (the documented compatibility gap; empty strings count as
+ * absent); `other` means it sent a string this project does not recognize.
+ * Neither is an error: both are unproven completions the caller's policy
+ * must handle.
  */
 export type ProviderFinishReason =
   | "stop"
@@ -163,10 +164,11 @@ export class SseParser {
   private readonly decoder = new TextDecoder();
 
   /**
-   * The last non-null `finish_reason` observed in this stream, as a raw
-   * provider string (contract §6). Stays `null` until one arrives; a second,
-   * different non-null value is a contradiction and yields a deterministic
-   * parser error instead of guessing a completion.
+   * The last non-null, non-empty `finish_reason` observed in this stream, as
+   * a raw provider string (contract §6). Empty strings are treated as absent
+   * and never recorded. Stays `null` until one arrives; a second, different
+   * non-null value is a contradiction and yields a deterministic parser error
+   * instead of guessing a completion.
    */
   private lastFinishReason: string | null = null;
 
@@ -388,9 +390,17 @@ export class SseParser {
         // (contract §6): a wrong-typed value or a second, different non-null
         // value in the same completion is a wire violation — signal a
         // deterministic parser error instead of guessing success. Repeating
-        // the same value is not contradictory and is allowed.
+        // the same value is not contradictory and is allowed. Empty strings
+        // are treated as absent and never recorded: some compatible servers
+        // (Ollama before ollama#4368, SGLang) send "" on non-final chunks to
+        // mean "not finished", and the non-streaming client normalizes the
+        // value the same way (`choice.finish_reason || null`).
         const rawFinishReason = choice?.finish_reason;
-        if (rawFinishReason !== undefined && rawFinishReason !== null) {
+        if (
+          rawFinishReason !== undefined &&
+          rawFinishReason !== null &&
+          rawFinishReason !== ""
+        ) {
           if (typeof rawFinishReason !== "string") {
             return [
               { type: "error", message: "Provider sent a malformed finish_reason type." },
