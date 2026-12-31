@@ -66,6 +66,17 @@ export function finishFrame(finishReason: FakeFinishReason): string {
 }
 
 /**
+ * A chunk whose `finish_reason` has a wire-violating type (number, boolean,
+ * object, array, ...). Negative-test-only: it describes what a broken provider
+ * puts on the wire so a test can pin the parser's deterministic error.
+ */
+export function malformedFinishReasonFrame(reason: unknown): string {
+  return sseFrame({
+    choices: [{ index: 0, delta: {}, finish_reason: reason }],
+  });
+}
+
+/**
  * A content chunk with the `finish_reason` property **absent** rather than present
  * and `null`. Most OpenAI-compatible servers omit the key on intermediate chunks, so
  * this is the shape they actually put on the wire. It is a separate builder because a
