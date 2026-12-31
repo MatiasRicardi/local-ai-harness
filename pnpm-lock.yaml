@@ -19,6 +19,9 @@ importers:
       '@fastify/sse':
         specifier: ^0.6.0
         version: 0.6.0(fastify@5.10.0)
+      '@office-kit/xlsx':
+        specifier: 0.24.2
+        version: 0.24.2
       consola:
         specifier: ^3.4.2
         version: 3.4.2
@@ -478,6 +481,10 @@ packages:
     peerDependencies:
       '@emnapi/core': ^1.7.1
       '@emnapi/runtime': ^1.7.1
+
+  '@office-kit/xlsx@0.24.2':
+    resolution: {integrity: sha512-QOzkHrtBqYRDrSRiQXqeUTWrbvx9G1/XkkfdhiIATlpZ78+cNgFOSdcKTGrgMHxdhOeHrx5hqGQKpKt7wFfNRg==}
+    engines: {node: '>=22.0.0'}
 
   '@one-ini/wasm@0.2.1':
     resolution: {integrity: sha512-TUqERXGNTifZ9y2g3wPxQrw3HpHv/02DsW3D90T9x0hhonrL1ZqpSmNrU2XkoIq0fP1N6gZfVQzy2Fw1ZvGBNg==}
@@ -1324,6 +1331,9 @@ packages:
     peerDependenciesMeta:
       picomatch:
         optional: true
+
+  fflate@0.8.4:
+    resolution: {integrity: sha512-31zLjOeUJqsPvFbeH42HtJbWsD1yuoqmx8qkBr34rC7FbWbN8R8wdFydoXLcT2zM+LjOdXZxUQ6e7lcub5vuoQ==}
 
   file-entry-cache@8.0.0:
     resolution: {integrity: sha512-XXTUwCvisa5oacNGRP9SfNtYBNAMi+RPwBFmblZEF7N7swHYQS6/Zfk7SRwx4D5j3CH211YNRco1DEMNVfZCnQ==}
@@ -2470,6 +2480,11 @@ snapshots:
       '@tybys/wasm-util': 0.10.3
     optional: true
 
+  '@office-kit/xlsx@0.24.2':
+    dependencies:
+      fflate: 0.8.4
+      saxes: 6.0.0
+
   '@one-ini/wasm@0.2.1': {}
 
   '@oxc-project/types@0.139.0': {}
@@ -3345,6 +3360,8 @@ snapshots:
   fdir@6.5.0(picomatch@4.0.5):
     optionalDependencies:
       picomatch: 4.0.5
+
+  fflate@0.8.4: {}
 
   file-entry-cache@8.0.0:
     dependencies:
