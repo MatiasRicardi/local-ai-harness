@@ -32,12 +32,16 @@ jobs:
       # Informational only: dependency findings never fail this job.
       # Scanned per package because the repo is a pnpm workspace: a root scan
       # would use the (empty) root inventory and report false "missing"
-      # findings for every workspace dependency.
-      - name: Dependency report (informational)
+      # findings for every workspace dependency. Each scan is its own step
+      # because depvitals exits 1 when it reports findings and run steps use
+      # bash -e: a failing scan in a shared block would skip the next command.
+      - name: Dependency report - backend (informational)
         continue-on-error: true
-        run: |
-          npx --yes depvitals backend
-          npx --yes depvitals frontend
+        run: npx --yes depvitals backend
+
+      - name: Dependency report - frontend (informational)
+        continue-on-error: true
+        run: npx --yes depvitals frontend
 
       - name: Test
         run: pnpm test
