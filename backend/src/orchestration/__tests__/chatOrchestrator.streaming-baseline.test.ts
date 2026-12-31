@@ -334,11 +334,12 @@ describe("ChatOrchestrator — buffered path (tools registered)", () => {
 // ── Abnormal completions that v1.3.0 must classify ─────────────────────────
 
 describe("ChatOrchestrator — abnormal completions", () => {
-  it("treats a contradictory tool_calls completion as a plain answer today", async () => {
-    // Contract §7 contradiction row: `finish_reason: "tool_calls"` with no
-    // fragments is indistinguishable from a clean answer in v1.2.0. Step 59 owns
-    // making this a typed provider error that no preview may commit on.
-    const events = await collect(
+  it("reports a contradictory tool_calls completion as a typed provider error", async () => {
+    // Contract §6 row 3: `finish_reason: "tool_calls"` with no fragments. Step
+    // 59 made the parser reject the shape deterministically, so the buffered
+    // round ends in a normalized INVALID_PROVIDER_RESPONSE error instead of a
+    // plain answer — no preview may ever commit on it.
+    const { events, error } = await collectUntilError(
       new ChatOrchestrator(createScriptedClient([contradictoryToolCallsRound()]).client).stream({
         providerConfig: CONFIG,
         messages: [userMessage("calculate")],
@@ -346,7 +347,10 @@ describe("ChatOrchestrator — abnormal completions", () => {
       }),
     );
 
-    expect(typesOf(events)).toEqual(["done"]);
+    // The buffered round contributes nothing: no delta, no done, no tool events.
+    expect(events).toEqual([]);
+    expect(error).toBeInstanceOf(AppError);
+    expect((error as AppError).code).toBe("INVALID_PROVIDER_RESPONSE");
   });
 
   it("treats a length-truncated round as a clean answer today", async () => {
@@ -364,13 +368,13 @@ describe("ChatOrchestrator — abnormal completions", () => {
     expect(textOf(events)).toBe("The answer is definitely");
   });
 
-  it("drops stray tool-call fragments from a stop round and answers without running the tool", async () => {
-    // Contract §6 "stop + fragments" row. Today the contradictory completion is a
-    // silent success: the parser drops the fragments, so the orchestrator has no
-    // tool call to validate and flushes the text as a normal answer. Step 59 must
-    // reject the shape without ever executing the incomplete call.
+  it("rejects stray tool-call fragments on a stop round without running the tool", async () => {
+    // Contract §6 "stop + fragments" row. Step 59 made the parser reject the
+    // contradictory shape deterministically, so the buffered round throws a
+    // normalized INVALID_PROVIDER_RESPONSE error: the incomplete call never
+    // reaches validation and the text is never flushed as a normal answer.
     const calculator = createFakeTool("calculator");
-    const events = await collect(
+    const { events, error } = await collectUntilError(
       new ChatOrchestrator(createScriptedClient([stopWithStrayToolCallFragmentsRound({ text: "The answer is 4." })]).client).stream({
         providerConfig: CONFIG,
         messages: [userMessage("calculate")],
@@ -378,8 +382,9 @@ describe("ChatOrchestrator — abnormal completions", () => {
       }),
     );
 
-    expect(typesOf(events)).toEqual(["delta", "done"]);
-    expect(textOf(events)).toBe("The answer is 4.");
+    expect(events).toEqual([]);
+    expect(error).toBeInstanceOf(AppError);
+    expect((error as AppError).code).toBe("INVALID_PROVIDER_RESPONSE");
     for (const lifecycle of ["tool_start", "tool_end", "sources"]) {
       expect(typesOf(events)).not.toContain(lifecycle);
     }

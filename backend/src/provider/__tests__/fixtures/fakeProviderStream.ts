@@ -274,7 +274,8 @@ export function toolRequestRound(options: {
 
 /**
  * A contradictory round: `finish_reason: "tool_calls"` but no tool fragment and
- * no content — the state Step 59 must reject and no preview may commit on.
+ * no content — the parser rejects this shape deterministically (Step 59), and
+ * no preview may commit on it.
  */
 export function contradictoryToolCallsRound(): FakeRound {
   const frames = [finishFrame("tool_calls"), doneFrame()];
@@ -328,8 +329,8 @@ export function toolRequestRoundWithoutText(options: {
 /**
  * `finish_reason: "stop"` on a round that **also** carried tool-call fragments —
  * the contradictory "`stop` + fragments" row of contract §6. `toolCallCount` counts
- * the fragments that are on the wire even though today's parser drops them, which
- * is exactly the silent success Step 59 turns into a typed integrity failure.
+ * the fragments that are on the wire; the parser rejects the shape
+ * deterministically (Step 59) instead of dropping them into a silent success.
  */
 export function stopWithStrayToolCallFragmentsRound(options: {
   text?: string;
@@ -371,9 +372,9 @@ export function truncatedOutputRound(text = "The answer is definitely"): FakeRou
 /**
  * `finish_reason: "length"` on a round that also carried tool-call fragments —
  * the other contradictory completion shape of contract §6 (`length` or
- * `content_filter` with fragments). Same silent success as the `stop` variant: the fragments are on
- * the wire, today's parser drops them, and the round reads as ordinary truncated
- * text. Step 59 owns the typed rejection.
+ * `content_filter` with fragments). The parser rejects the shape
+ * deterministically (Step 59) instead of reading the round as ordinary
+ * truncated text.
  */
 export function lengthWithStrayToolCallFragmentsRound(options: {
   text?: string;

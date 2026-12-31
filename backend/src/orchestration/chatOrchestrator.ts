@@ -818,7 +818,13 @@ export class ChatOrchestrator {
       { tools: opts.tools, toolChoice: opts.toolChoice, signal: opts.signal },
     );
 
-    const parser = new SseParser({ signal: opts.signal });
+    const parser = new SseParser({
+      signal: opts.signal,
+      // A tool-attached round must never turn an unclassifiable chunk into
+      // text (Step 59, contract §6): fail closed on malformed SSE data instead
+      // of using the raw-text fallback the no-tools path keeps.
+      failClosedOnMalformedChunks: opts.tools !== undefined && opts.tools.length > 0,
+    });
     const reader = stream.getReader();
 
     const textDeltas: string[] = [];
