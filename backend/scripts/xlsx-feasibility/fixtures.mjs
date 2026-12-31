@@ -121,8 +121,11 @@ export function lyingHeaderZip() {
     const localOffset = view.getUint32(pos + 42, true);
     const name = new TextDecoder().decode(out.subarray(pos + 46, pos + 46 + nameLen));
     if (name === 'xl/worksheets/sheet1.xml') {
-      view.setUint32(pos + 24, 64, true); // central: uncompressed size -> 64
-      view.setUint32(localOffset + 24, 64, true); // local header: uncompressed size -> 64
+      // Central directory record: uncompressed size is at +24.
+      view.setUint32(pos + 24, 64, true);
+      // Local file header: uncompressed size is at +22 (the filename length is
+      // at +26, so writing at +24 would clobber it and corrupt the archive).
+      view.setUint32(localOffset + 22, 64, true);
     }
     pos += 46 + nameLen + extraLen + commentLen;
   }
@@ -181,6 +184,15 @@ export const scenarios = [
     fixture: 'lying-header-8mb',
     opts: { decompressionLimits: { maxEntryUncompressedBytes: 1_048_576 } },
     note: 'declared size lies (64 B); tests runtime charging vs header trust',
+  },
+  {
+    // Companion evidence: the same lying archive with the guard disabled must
+    // read successfully, proving the fixture is a valid archive that lies about
+    // its size rather than a corrupt one.
+    name: 'lying-header-guard-disabled',
+    fixture: 'lying-header-8mb',
+    opts: { decompressionLimits: false },
+    note: 'same lying fixture, guard off; must read the row (fixture validity proof)',
   },
   {
     name: 'guard-disabled-8mb',
