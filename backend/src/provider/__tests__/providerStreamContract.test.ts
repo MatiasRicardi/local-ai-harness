@@ -10,8 +10,13 @@
  *
  * Updated by Step 58: the parser now surfaces a typed `finish` event carrying
  * the semantic completion reason (contract §6), so the former "finish_reason
- * is opaque" baseline asserts that signal instead of its absence. Everything
- * else remains v1.2.0 characterization.
+ * is opaque" baseline asserts that signal instead of its absence.
+ *
+ * Updated by Step 59: the contradictory tool-fragment shapes — stray fragments
+ * on a non-tool finish, and a `tool_calls` finish with no complete call — are
+ * now deterministic parser errors instead of silent successes (contract §6).
+ *
+ * Everything else remains v1.2.0 characterization.
  *
  * Nothing here asserts `v1.3.0` behavior that is not implemented yet, and the
  * fixtures never touch the network: every stream is a fake provider built from
@@ -221,21 +226,23 @@ describe("finish_reason is surfaced as a semantic finish event (Step 58)", () =>
     expect(events[1]).toEqual({ type: "finish", reason: "length" });
   });
 
-  it("drops the fragments of a length round and reports ordinary truncated text", async () => {
+  it("reports a length round with stray tool-call fragments as a typed integrity failure", async () => {
     // The other contradictory completion shape of contract §6: `length` together
-    // with stray tool-call fragments. The parser still drops the fragments and
-    // ends the round as plain (truncated) text — no tool event, no error — but
-    // now surfaces the typed "length" reason (Step 58). Step 59 turns the
-    // contradictory shape itself into a typed chunk-integrity failure.
+    // with stray tool-call fragments. Step 59 turned the shape into a typed
+    // chunk-integrity failure: the text that arrived is still reported as a
+    // delta, but the round never completes — no tool event, no finish, no done.
     const round = lengthWithStrayToolCallFragmentsRound({ text: "It continues but ran out of" });
     const events = await collectEvents(readerFromText(framesToText(round.frames)));
 
     expect(round.finishReason).toBe("length");
     expect(round.toolCallCount).toBe(1);
-    expect(typesOf(events)).toEqual(["delta", "finish", "done"]);
+    expect(typesOf(events)).toEqual(["delta", "error"]);
     expect(textOf(events)).toBe("It continues but ran out of");
-    expect(events).not.toContainEqual(expect.objectContaining({ type: "tool_calls" }));
-    expect(events).not.toContainEqual(expect.objectContaining({ type: "error" }));
+    expect(events[1]).toEqual({
+      type: "error",
+      message: "Provider sent tool call fragments without a tool_calls finish reason.",
+    });
+    expect(events.some((event) => event.type === "tool_calls")).toBe(false);
   });
 
   it("parses an omitted finish_reason property exactly like an explicit null one", async () => {
@@ -293,33 +300,37 @@ describe("Baseline: tool-call fragments", () => {
     expect(typesOf(events)).toEqual(["delta", "tool_calls", "finish", "done"]);
   });
 
-  it("reports a tool_calls finish reason with no fragments (Step 59 owns the rejection)", async () => {
+  it("reports a tool_calls finish reason with no fragments as a typed error", async () => {
     const round = contradictoryToolCallsRound();
     const events = await collectEvents(readerFromText(framesToText(round.frames)));
 
-    // This contradictory round still parses without a tool_calls event or an
-    // error, but the parser now reports the semantic reason (Step 58). The v1.3.0
-    // contract forbids committing a preview on it; Step 59 owns the rejection.
-    expect(typesOf(events)).toEqual(["finish", "done"]);
-    expect(events[0]).toEqual({ type: "finish", reason: "tool_calls" });
-    expect(events.some((event) => event.type === "tool_calls")).toBe(false);
+    // Contract §6 row 3: a `tool_calls` finish that never produced a complete
+    // call is a contradiction, not a completion. Step 59 rejects it
+    // deterministically; no tool event and no finish can ever reach the caller.
+    expect(typesOf(events)).toEqual(["error"]);
+    expect(events[0]).toEqual({
+      type: "error",
+      message: "Provider reported a tool_calls finish with no complete tool call.",
+    });
   });
 
-  it("drops the fragments of a stop round and completes it as a plain answer", async () => {
+  it("reports stray tool-call fragments on a stop round as a typed integrity failure", async () => {
     const round = stopWithStrayToolCallFragmentsRound({ text: "The answer is 4." });
     const events = await collectEvents(readerFromText(framesToText(round.frames)));
 
-    // The contract §6 "stop + fragments" row: the contradictory shape is still
-    // a silent success at this layer — the fragments never reach the caller and
-    // the text answer completes normally — but the parser now surfaces the
-    // typed "stop" reason (Step 58). Step 59 must turn it into a typed
-    // integrity failure without ever executing the incomplete call.
+    // The contract §6 "stop + fragments" row: Step 59 turns the contradictory
+    // shape into a typed integrity failure. The text that arrived is still
+    // reported as a delta, but the round never completes and the incomplete
+    // call never reaches the caller as a tool event — so it can never execute.
     expect(round.toolCallCount).toBe(1);
     expect(round.finishReason).toBe("stop");
-    expect(typesOf(events)).toEqual(["delta", "finish", "done"]);
+    expect(typesOf(events)).toEqual(["delta", "error"]);
     expect(textOf(events)).toBe("The answer is 4.");
+    expect(events[1]).toEqual({
+      type: "error",
+      message: "Provider sent tool call fragments without a tool_calls finish reason.",
+    });
     expect(events.some((event) => event.type === "tool_calls")).toBe(false);
-    expect(events.some((event) => event.type === "error")).toBe(false);
   });
 
   it("assembles a tool round that streamed no text at all", async () => {

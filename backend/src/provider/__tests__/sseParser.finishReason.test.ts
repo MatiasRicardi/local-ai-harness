@@ -32,6 +32,7 @@ import {
   readerFromChunks,
   readerFromText,
   splitBytes,
+  toolCallFrame,
   toolRequestRound,
 } from "./fixtures/fakeProviderStream.js";
 
@@ -54,10 +55,19 @@ describe("finish event — reason mapping", () => {
   for (const [wireReason, expected] of cases) {
     it(`maps finish_reason ${JSON.stringify(wireReason)} to "${expected}"`, async () => {
       const text = "An answer.";
+      // A `tool_calls` finish with no accumulated fragments is a contract §6
+      // contradiction (Step 59), so the mapping stream for that reason carries
+      // a complete tool call alongside the text.
       const frames =
         wireReason === null
           ? [contentFrame(text), doneFrame()]
-          : [contentFrame(text, wireReason), doneFrame()];
+          : wireReason === "tool_calls"
+            ? [
+                toolCallFrame({ index: 0, id: "c1", type: "function", function: { name: "calculator", arguments: "{}" } }),
+                contentFrame(text, wireReason),
+                doneFrame(),
+              ]
+            : [contentFrame(text, wireReason), doneFrame()];
       const events = await collectEvents(readerFromText(framesToText(frames)));
 
       const finishEvents = events.filter((event) => event.type === "finish");

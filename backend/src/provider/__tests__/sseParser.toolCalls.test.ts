@@ -50,9 +50,11 @@ function createControllableReader() {
   };
 }
 
-/** Collect events until a terminal (done/error) event is emitted. */
-async function collect(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<SseEvent[]> {
-  const parser = new SseParser();
+/** Collect events from a parser until a terminal (done/error) event is emitted. */
+async function collectWith(
+  parser: SseParser,
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): Promise<SseEvent[]> {
   const events: SseEvent[] = [];
   for await (const event of parser.parse(reader)) {
     events.push(event);
@@ -61,6 +63,11 @@ async function collect(reader: ReadableStreamDefaultReader<Uint8Array>): Promise
     }
   }
   return events;
+}
+
+/** Collect events with a default (lenient, no-tools) parser. */
+async function collect(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<SseEvent[]> {
+  return collectWith(new SseParser(), reader);
 }
 
 // ── Tool call accumulation ───────────────────────────────────────────────────
@@ -230,7 +237,7 @@ describe("SseParser tool calls", () => {
     expect(events[events.length - 1]).toEqual({ type: "done" });
   });
 
-  it("ignores malformed tool_calls fragments (missing index)", async () => {
+  it("ignores malformed tool_calls fragments and reports the empty tool_calls finish as an error", async () => {
     const reader = createReader(
       toolFrame({
         tool_calls: [
@@ -243,9 +250,14 @@ describe("SseParser tool calls", () => {
     );
 
     const events = await collect(reader);
-    // No valid tool call was accumulated, so no tool_calls result is emitted.
+    // The unclassifiable fragments are still ignored (no accumulation, no
+    // crash), but the round no longer ends as a success: a tool_calls finish
+    // that produced no complete tool call is a contract §6 contradiction and
+    // surfaces as a deterministic error (Step 59).
     expect(events.find((e) => e.type === "tool_calls")).toBeUndefined();
-    expect(events[events.length - 1]).toEqual({ type: "done" });
+    expect(events).toEqual([
+      { type: "error", message: "Provider reported a tool_calls finish with no complete tool call." },
+    ]);
   });
 
   it("ignores null and primitive tool_calls fragments without throwing", async () => {
@@ -278,13 +290,17 @@ describe("SseParser tool calls", () => {
     expect(events[events.length - 1]).toEqual({ type: "done" });
   });
 
-  it("does not emit tool_calls when finish_reason is tool_calls but nothing accumulated", async () => {
+  it("reports an error when finish_reason tool_calls arrives with nothing accumulated", async () => {
     const reader = createReader(
       toolFrame({ finish_reason: "tool_calls" }, "tool_calls") + "data: [DONE]\n\n",
     );
     const events = await collect(reader);
+    // No fragments and no emitted call: contract §6 row 3 forbids treating
+    // this contradictory finish as an ordinary completion (Step 59).
     expect(events.find((e) => e.type === "tool_calls")).toBeUndefined();
-    expect(events[events.length - 1]).toEqual({ type: "done" });
+    expect(events).toEqual([
+      { type: "error", message: "Provider reported a tool_calls finish with no complete tool call." },
+    ]);
   });
 
   it("regression: a normal text stream still yields only deltas and done", async () => {
@@ -316,5 +332,150 @@ describe("SseParser tool calls", () => {
       if (event.type === "error") break;
     }
     expect(events[0]).toEqual({ type: "error", message: "Stream aborted" });
+  });
+});
+
+// ── Chunk integrity with tools (Step 59, contract §6) ───────────────────────
+
+describe("SseParser tool chunk integrity (Step 59)", () => {
+  it("recognizes content and tool_calls fragments in the same payload", async () => {
+    // One chunk carries both `delta.content` and `delta.tool_calls` with the
+    // tool finish. The text keeps its event order ahead of the tool_calls
+    // event instead of being dropped by the emission path.
+    const reader = createReader(
+      toolFrame({
+        content: "Working on it.",
+        tool_calls: [
+          { index: 0, id: "c1", type: "function", function: { name: "calculator", arguments: '{"expression":"2+2"}' } },
+        ],
+      }, "tool_calls") +
+        "data: [DONE]\n\n",
+    );
+
+    const events = await collect(reader);
+    expect(events).toEqual([
+      { type: "delta", text: "Working on it." },
+      {
+        type: "tool_calls",
+        toolCalls: [
+          { index: 0, id: "c1", type: "function", function: { name: "calculator", arguments: '{"expression":"2+2"}' } },
+        ],
+      },
+      { type: "finish", reason: "tool_calls" },
+      { type: "done" },
+    ]);
+  });
+
+  it("accumulates fragments that arrive before the text", async () => {
+    // Fragments precede the content frame; the tool call still assembles
+    // correctly and the text delta keeps its natural position.
+    const reader = createReader(
+      toolFrame({ tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "calculator", arguments: '{"expression"' } }] }) +
+        toolFrame({ content: "Let me calculate that." }) +
+        toolFrame({ tool_calls: [{ index: 0, function: { arguments: ':"2+2"}' } }] }) +
+        toolFrame({ finish_reason: "tool_calls" }, "tool_calls") +
+        "data: [DONE]\n\n",
+    );
+
+    const events = await collect(reader);
+    expect(events.map((e) => e.type)).toEqual(["delta", "tool_calls", "finish", "done"]);
+    expect(events[0]).toEqual({ type: "delta", text: "Let me calculate that." });
+    if (events[1]?.type !== "tool_calls") {
+      throw new Error("expected tool_calls event");
+    }
+    expect(events[1].toolCalls[0].function).toEqual({ name: "calculator", arguments: '{"expression":"2+2"}' });
+  });
+
+  it("errors on a structurally malformed tool call fragment", async () => {
+    // Placed fragments (object + integer index) with structural violations are
+    // wire malformations, not ignorable noise (Step 59). The error message is
+    // static and never quotes the malformed payload.
+    const malformedFragments: unknown[] = [
+      { index: 0, function: null },
+      { index: 0, function: "calculator" },
+      { index: 0, function: { name: 42 } },
+      { index: 0, function: { arguments: 42 } },
+      { index: 0, id: 42 },
+      { index: 0, type: "bar" },
+    ];
+
+    for (const fragment of malformedFragments) {
+      const reader = createReader(
+        toolFrame({ tool_calls: [fragment] }) + "data: [DONE]\n\n",
+      );
+      const events = await collect(reader);
+      expect(events, JSON.stringify(fragment)).toEqual([
+        { type: "error", message: "Provider sent a malformed tool call fragment." },
+      ]);
+    }
+  });
+
+  it("errors when stray fragments end a round without a tool_calls finish reason", async () => {
+    // A fragment with no finish reason at all: contract §6 row 2 — the round
+    // must not end as an ordinary completion. The incomplete call is never
+    // emitted, so it can never reach execution.
+    const reader = createReader(
+      toolFrame({ tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "calculator", arguments: "{}" } }] }) +
+        "data: [DONE]\n\n",
+    );
+
+    const events = await collect(reader);
+    expect(events).toEqual([
+      { type: "error", message: "Provider sent tool call fragments without a tool_calls finish reason." },
+    ]);
+  });
+
+  it("fails closed on malformed JSON when tools are advertised, and keeps the raw-text fallback otherwise", async () => {
+    // Contract §6: an unclassifiable chunk can never be safely committed as
+    // text on a tool-attached round. The no-tools path keeps the v1.2.0
+    // compatibility fallback (raw data as delta text).
+    const corrupted = 'data: {"choices": [oops\n\n' + "data: [DONE]\n\n";
+
+    const strictEvents = await collectWith(
+      new SseParser({ failClosedOnMalformedChunks: true }),
+      createReader(corrupted),
+    );
+    expect(strictEvents).toEqual([
+      { type: "error", message: "Provider sent a malformed streaming chunk." },
+    ]);
+
+    const lenientEvents = await collect(createReader(corrupted));
+    expect(lenientEvents).toEqual([
+      { type: "delta", text: '{"choices": [oops' },
+      { type: "finish", reason: "missing" },
+      { type: "done" },
+    ]);
+  });
+
+  it("keeps a mixed content/tool round identical across byte splits and CRLF endings", async () => {
+    // Multibyte characters in both the fragment payload and the text, sliced
+    // at 5-byte boundaries, and the same bytes with CRLF line endings, must
+    // parse to exactly the events of the single-shot LF parse.
+    const text =
+      toolFrame({ tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "calc_\u2713", arguments: '{"q":"caf\u00e9"}' } }] }) +
+      toolFrame({ content: "Working \u2713" }) +
+      toolFrame({ finish_reason: "tool_calls" }, "tool_calls") +
+      "data: [DONE]\n\n";
+
+    const single = await collect(createReader(text));
+    expect(single.map((e) => e.type)).toEqual(["delta", "tool_calls", "finish", "done"]);
+
+    const bytes = new TextEncoder().encode(text);
+    const control = createControllableReader();
+    const iter = new SseParser().parse(control.reader);
+    const slicedEvents: SseEvent[] = [];
+    for (let i = 0; i < bytes.length; i += 5) {
+      control.pushBytes(bytes.slice(i, i + 5));
+    }
+    control.end();
+    for await (const event of iter) {
+      slicedEvents.push(event);
+      if (event.type === "done" || event.type === "error") break;
+    }
+
+    const crlfEvents = await collect(createReader(text.replaceAll("\n\n", "\r\n\r\n")));
+
+    expect(slicedEvents).toEqual(single);
+    expect(crlfEvents).toEqual(single);
   });
 });
